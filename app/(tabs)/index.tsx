@@ -220,6 +220,11 @@ const styles = StyleSheet.create({
   pulseHeader: { alignItems: 'flex-end', marginBottom: 15 },
   pulseTag: { fontSize: 9, fontWeight: '900', color: '#8B5CF6', letterSpacing: 1 },
   chartContainer: { flexDirection: 'row', alignItems: 'center' },
-  axisLabels: { justifyContent: 'space-between', height: 70, marginRight: 15, paddingVertical: 2 },
-  axisText: { fontSize: 8, fontWeight: '800', color: '#94A3B8', opacity: 0.6 },
+  axisLabels: { 
+    height: 80, 
+    justifyContent: 'space-between', 
+    marginRight: 12, 
+    paddingVertical: 5, // Centers labels precisely on the 10, 40, 70 lines
+  },
+  axisText: { fontSize: 7, fontWeight: '900', color: '#94A3B8', opacity: 0.8 },
 });
