@@ -1,7 +1,13 @@
 import axios from 'axios';
+import Constants from 'expo-constants';
 
-// Replace this with your actual IP address found from ipconfig
-const API_BASE_URL = 'http://192.168.1.34:5000'; 
+const getHostIp = () => {
+  const hostUri = Constants.expoConfig?.hostUri;
+  if (!hostUri) return '127.0.0.1';
+  return hostUri.split(':')[0];
+};
+
+const API_BASE_URL = `http://${getHostIp()}:5000`;
 
 export const analyzeText = async (text: string) => {
   const response = await axios.post(`${API_BASE_URL}/predict`, { text });
