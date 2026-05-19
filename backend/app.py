@@ -6,8 +6,8 @@ import librosa
 import pickle
 import re
 
-# Explicitly add FFmpeg to the system path so pydub can find it
-os.environ["PATH"] += os.pathsep + r"C:\Users\Saim\miniconda3\envs\emotion_clean\Library\bin"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+os.environ["PATH"] += os.pathsep + BASE_DIR
 
 from flask import Flask, request, jsonify
 from flask_cors import CORS
@@ -15,13 +15,37 @@ from flask_cors import CORS
 from concurrent.futures import ThreadPoolExecutor
 from pydub import AudioSegment
 
-# Suppress noise
+AudioSegment.converter = os.path.join(BASE_DIR, "ffmpeg.exe")
+AudioSegment.ffmpeg = os.path.join(BASE_DIR, "ffmpeg.exe")
+AudioSegment.ffprobe = os.path.join(BASE_DIR, "ffprobe.exe")
+
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 warnings.filterwarnings('ignore')
 
 app = Flask(__name__)
 CORS(app)
 executor = ThreadPoolExecutor(max_workers=4)
+
+EMOTION_METADATA = {
+    "happiness": {"intensity": "Vibrant", "insight": "Great vibes! Your positivity is contagious."},
+    "happy": {"intensity": "Vibrant", "insight": "Great vibes! Your positivity is contagious."},
+    "sadness": {"intensity": "Subtle", "insight": "It's okay to feel this way. Take some time for yourself."},
+    "sad": {"intensity": "Subtle", "insight": "It's okay to feel this way. Take some time for yourself."},
+    "anger": {"intensity": "Strong", "insight": "Take a deep breath. Try to find a calm moment."},
+    "angry": {"intensity": "Strong", "insight": "Take a deep breath. Try to find a calm moment."},
+    "fear": {"intensity": "Noticeable", "insight": "Take it slow. You're safe and in control."},
+    "fearful": {"intensity": "Noticeable", "insight": "Take it slow. You're safe and in control."},
+    "surprise": {"intensity": "Dynamic", "insight": "Expect the unexpected! What a moment."},
+    "surprised": {"intensity": "Dynamic", "insight": "Expect the unexpected! What a moment."},
+    "disgust": {"intensity": "Moderate", "insight": "Focus on something pleasant to reset your mood."},
+    "disgusted": {"intensity": "Moderate", "insight": "Focus on something pleasant to reset your mood."},
+    "neutral": {"intensity": "Calm", "insight": "Balanced and steady. A peaceful state of mind."},
+}
+
+def get_intensity(confidence):
+    if confidence > 0.50: return "Strong"
+    if confidence > 0.30: return "Moderate"
+    return "Light"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODEL_DIR = os.path.join(BASE_DIR, '..', 'models')
@@ -30,9 +54,15 @@ print("\n" + "="*60)
 print("EMOTION SENSING AI - BACKEND ENGINE")
 print("="*60)
 
-# ---------------- TEXT MODEL ----------------
+# text model 
 TEXT_MODEL_LOADED = False
+text_model = None
+text_tokenizer = None
+fallback_model = None
+fallback_vectorizer = None
+
 try:
+    print("Attempting to load DistilBERT model...")
     from transformers import AutoTokenizer, AutoModelForSequenceClassification
     import torch
     import torch.nn.functional as F
@@ -45,15 +75,24 @@ try:
 
     id2label = text_model.config.id2label
     TEXT_MODEL_LOADED = True
-
-    print("[OK] Text Model loaded")
+    print("[OK] Text Model (DistilBERT) loaded")
 
 except Exception as e:
-    print(f"[!] Text Model Error: {e}")
-    text_model = None
-    text_tokenizer = None
+    print(f"[!] DistilBERT Load Error: {e}")
+    print("Falling back to PKL model (scikit-learn)...")
+    
+    try:
+        with open(os.path.join(MODEL_DIR, 'text', 'text_emotion_model.pkl'), 'rb') as f:
+            fallback_model = pickle.load(f)
+        with open(os.path.join(MODEL_DIR, 'text', 'text_tfidf_vectorizer.pkl'), 'rb') as f:
+            fallback_vectorizer = pickle.load(f)
+        
+        TEXT_MODEL_LOADED = True
+        print("[OK] Fallback Text Model (PKL) loaded")
+    except Exception as fe:
+        print(f"[!] Fatal: Could not load any text model. {fe}")
 
-# ---------------- AUDIO MODEL ----------------
+# audio model
 AUDIO_LOADED = False
 try:
     with open(os.path.join(MODEL_DIR, 'audio', 'audio_emotion_model.pkl'), 'rb') as f:
@@ -73,7 +112,6 @@ except Exception as e:
     audio_model = None
 
 
-# ---------------- HELPERS ----------------
 def preprocess_text(text):
     text = str(text).lower()
     text = re.sub(r'[^a-zA-Z\s]', '', text)
@@ -92,41 +130,68 @@ def extract_audio_features(file_path):
     return np.concatenate([mfcc, chroma, mel, [zcr], [rms]]).reshape(1, -1)
 
 
-# ---------------- ROUTES ----------------
+# routes
 
 @app.route('/predict', methods=['POST'])
 def predict_text():
     try:
-        if text_model is None:
-            return jsonify({'error': 'Text model not loaded'}), 500
+        if not TEXT_MODEL_LOADED:
+            return jsonify({'error': 'No text model available'}), 500
 
         data = request.get_json()
         text = data.get('text', '')
+        if not text:
+            return jsonify({'error': 'No text provided'}), 400
 
         cleaned = preprocess_text(text)
 
-        inputs = text_tokenizer(cleaned, return_tensors="pt", truncation=True, padding=True)
+        if text_model is not None:
+            import torch
+            import torch.nn.functional as F
+            inputs = text_tokenizer(cleaned, return_tensors="pt", truncation=True, padding=True)
+            with torch.no_grad():
+                logits = text_model(**inputs).logits
+                probs = F.softmax(logits, dim=-1)[0].tolist()
 
-        with torch.no_grad():
-            logits = text_model(**inputs).logits
-            probs = F.softmax(logits, dim=-1)[0].tolist()
+            idx = int(np.argmax(probs))
+            raw_emotion = id2label[idx]
+            confidence = float(probs[idx])
+            
+            top_indices = np.argsort(probs)[::-1][:3]
+            top_3 = [
+                {'emotion': id2label[i], 'confidence': float(probs[i])}
+                for i in top_indices
+            ]
+        
+        elif fallback_model is not None:
+            X_tfidf = fallback_vectorizer.transform([cleaned])
+            raw_emotion = fallback_model.predict(X_tfidf)[0]
+            
+            dec_func = fallback_model.decision_function(X_tfidf)[0]
+            exp_scores = np.exp(dec_func - np.max(dec_func))
+            probs = exp_scores / exp_scores.sum()
+            
+            idx = list(fallback_model.classes_).index(raw_emotion)
+            confidence = float(probs[idx])
+            
+            top_indices = np.argsort(probs)[::-1][:3]
+            top_3 = [
+                {'emotion': fallback_model.classes_[i], 'confidence': float(probs[i])}
+                for i in top_indices
+            ]
+        
+        else:
+            return jsonify({'error': 'Text model components missing'}), 500
 
-        idx = int(np.argmax(probs))
-        raw_emotion = id2label[idx]
-
-        top_indices = np.argsort(probs)[::-1][:3]
-        top_3 = [
-            {
-                'emotion': id2label[i],
-                'confidence': float(probs[i])
-            }
-            for i in top_indices
-        ]
+        meta = EMOTION_METADATA.get(raw_emotion.lower(), {"intensity": "Stable", "insight": "Analyzing your mood..."})
+        
+        calculated_intensity = get_intensity(confidence)
 
         return jsonify({
             'success': True,
-            'emotion': raw_emotion,
-            'confidence': float(probs[idx]),
+            'emotion': raw_emotion.capitalize(),
+            'intensity': calculated_intensity if calculated_intensity != "Moderate" else meta["intensity"],
+            'insight': meta["insight"],
             'top_3': top_3
         })
 
@@ -147,38 +212,47 @@ def predict_audio():
         print("Filename:", audio_file.filename)
         print("Content-Type:", audio_file.content_type)
 
-        # STEP 1: Save uploaded file (DO NOT force WAV)
+        # save uploaded file 
         with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as tmp_in:
             audio_file.save(tmp_in.name)
             input_path = tmp_in.name
 
-        # STEP 2: Convert to WAV using FFmpeg (via pydub)
+        # convert to wav using FFmpeg 
         with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp_out:
             output_path = tmp_out.name
 
         audio = AudioSegment.from_file(input_path)
         audio.export(output_path, format="wav")
 
-        # STEP 3: Extract features
+        # extract features
         features = extract_audio_features(output_path)
         features_scaled = audio_scaler.transform(features)
 
-        # STEP 4: Predict
+        # predict
         proba = audio_model.predict_proba(features_scaled)[0]
         idx = int(np.argmax(proba))
 
-        # STEP 5: Cleanup
+        # cleanup
         os.unlink(input_path)
         os.unlink(output_path)
 
+        # result processing
+        emotion = audio_label_encoder.classes_[idx]
+        confidence = float(proba[idx])
+
+        # map to human-friendly output
+        meta = EMOTION_METADATA.get(emotion.lower(), {"intensity": "Stable", "insight": "Analyzing your voice..."})
+        calculated_intensity = get_intensity(confidence)
+
         return jsonify({
             'success': True,
-            'emotion': audio_label_encoder.classes_[idx],
-            'confidence': float(proba[idx])
+            'emotion': emotion.capitalize(),
+            'intensity': calculated_intensity if calculated_intensity != "Moderate" else meta["intensity"],
+            'insight': meta["insight"]
         })
 
     except Exception as e:
-        print("\n[❌] AUDIO PREDICTION ERROR:")
+        print("\n AUDIO PREDICTION ERROR:")
         import traceback
         traceback.print_exc()
 
